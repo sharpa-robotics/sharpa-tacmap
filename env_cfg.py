@@ -220,8 +220,8 @@ class SharpaWaveEnvCfg(DirectRLEnvCfg):
     )
 
     # tacmap sensor
-    POINTS_NPY_4F = "assets/tactilesensor_map/tactileSensor_map_4F_point_origin.npy"
-    NORMALS_NPY_4F = "assets/tactilesensor_map/tactileSensor_map_4F_normal_origin.npy"
+    POINTS_NPY_4F = "assets/tactilesensor_map/tactileSensor_map_4F_point.npy"
+    NORMALS_NPY_4F = "assets/tactilesensor_map/tactileSensor_map_4F_normal.npy"
     POINTS_NPY_TH = "assets/tactilesensor_map/tactileSensor_map_TH_point.npy"
     NORMALS_NPY_TH = "assets/tactilesensor_map/tactileSensor_map_TH_normal.npy"
     resolution_step = 1
