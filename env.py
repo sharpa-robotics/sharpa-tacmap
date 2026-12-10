@@ -9,13 +9,13 @@ from isaaclab.assets import Articulation, RigidObject
 from isaaclab.envs import DirectRLEnv
 from isaaclab.sim.spawners.from_files import GroundPlaneCfg, spawn_ground_plane
 from isaaclab.sensors import ContactSensor
-from isaaclab.utils.math import quat_conjugate, quat_inv, quat_mul, axis_angle_from_quat, saturate
+from isaaclab.utils.math import quat_conjugate, quat_inv, quat_mul, quat_apply, axis_angle_from_quat, saturate
 from isaaclab.markers import VisualizationMarkers
 from isaaclab.markers.config import FRAME_MARKER_CFG
 
-from .env_cfg import SharpaWaveEnvCfg
-from .tacmap_sensor.sharpa_tacmap_vbts import SharpaTacmap
-from .torch_jit_utils import chain_transform, transform_between_frames, unscale
+from env_cfg import SharpaWaveEnvCfg
+from tacmap_sensor.sharpa_tacmap_vbts import SharpaTacmap
+from torch_jit_utils import chain_transform, transform_between_frames, unscale
 
 
 class SharpaWaveInhandRotateTactileAlignEnv(DirectRLEnv):
@@ -53,6 +53,7 @@ class SharpaWaveInhandRotateTactileAlignEnv(DirectRLEnv):
 
         self.finger_bodies = [self.hand.body_names.index(name) for name in self.cfg.fingertip_body_names]
         self.num_fingertips = len(self.finger_bodies)
+        self._resolve_fingertip_offsets()
 
         joint_pos_limits = self.hand.root_physx_view.get_dof_limits().to(self.device)
         self.hand_dof_lower_limits = joint_pos_limits[..., 0] * self.cfg.dof_limits_scale
@@ -101,7 +102,7 @@ class SharpaWaveInhandRotateTactileAlignEnv(DirectRLEnv):
         self.action_sequence_id = 0
         self.total_round = 0
         self.force_collect = torch.zeros((self.num_envs, 0, 5, 6), dtype=torch.float32, device=self.device)
-        self.pos_diff = torch.zeros((self.num_envs, 0, 22), dtype=torch.float32, device=self.device)
+        self.pos_diff = torch.zeros((self.num_envs, 0, self.num_hand_dofs), dtype=torch.float32, device=self.device)
         self.press_direction = torch.zeros((self.num_envs, 3), dtype=torch.float32, device=self.device)
         self.target_press_pos = torch.zeros((self.num_envs, 3), dtype=torch.float32, device=self.device)
         self.target_press_rot = torch.zeros((self.num_envs, 4), dtype=torch.float32, device=self.device)
@@ -111,6 +112,26 @@ class SharpaWaveInhandRotateTactileAlignEnv(DirectRLEnv):
         self.init_finger_pos = torch.zeros((self.num_envs, 3), dtype=torch.float32, device=self.device)
         self.init_finger_rot = torch.zeros((self.num_envs, 4), dtype=torch.float32, device=self.device)
         self.first_begin = True
+
+    def _resolve_fingertip_offsets(self):
+        """Resolve virtual tips from USD instead of treating them as rigid bodies."""
+        if self.cfg.fingertip_local_poses is None:
+            return
+        from pxr import UsdGeom
+        stage = self.sim.stage
+        cache = UsdGeom.XformCache()
+        positions, rotations = [], []
+        for body_name, tip_name in zip(self.cfg.fingertip_body_names, self.cfg.fingertip_local_poses):
+            parent = stage.GetPrimAtPath(f"/World/envs/env_0/Robot/{body_name}")
+            tip = parent.GetChild(tip_name)
+            if not tip:
+                raise ValueError(f"Missing virtual fingertip: {parent.GetPath()}/{tip_name}")
+            matrix = cache.ComputeRelativeTransform(tip, parent)[0]
+            quat = matrix.ExtractRotationQuat()
+            positions.append(tuple(matrix.ExtractTranslation()))
+            rotations.append((quat.GetReal(), *quat.GetImaginary()))
+        self._tip_offsets = torch.tensor(positions, device=self.device, dtype=torch.float32).unsqueeze(0)
+        self._tip_rotations = torch.tensor(rotations, device=self.device, dtype=torch.float32).unsqueeze(0)
 
     def _setup_scene(self):
         self.object = RigidObject(self.cfg.object_cfg)
@@ -141,7 +162,7 @@ class SharpaWaveInhandRotateTactileAlignEnv(DirectRLEnv):
             axes_marker_cfg.markers["frame"].scale = (axes_length, axes_length, axes_length)
             self._axes_visualizer = VisualizationMarkers(axes_marker_cfg)
 
-    def _pre_physics_step(self, actions: torch.Tensor) -> None:
+    def _place_presser(self) -> None:
         elastomer_name = f"right_{self.cfg.action_target_fingertip[1]}_elastomer"
         body_idx = self.hand.body_names.index(elastomer_name)
         target_finger_pos = self.hand.data.body_link_state_w[:, body_idx, :3]
@@ -161,9 +182,15 @@ class SharpaWaveInhandRotateTactileAlignEnv(DirectRLEnv):
             target_finger_pos, target_finger_rot
         )
 
+        if getattr(self, "settling", False):
+            # Keep the presser clear while the articulated hand resolves its
+            # initial constraints. This phase is recorded, not discarded.
+            target_press_pos = self.scene.env_origins + torch.tensor([0.4, 0.0, 0.9], device=self.device)
+            target_press_rot = torch.zeros_like(target_press_rot)
+            target_press_rot[:, 0] = 1.0
+
         self.target_press_pos[:] = target_press_pos
         self.target_press_rot[:] = target_press_rot
-        self.env_step_counter += 1
 
         object_default_state = self.object.data.default_root_state.clone()
         object_default_state[:, :3] = target_press_pos
@@ -172,24 +199,23 @@ class SharpaWaveInhandRotateTactileAlignEnv(DirectRLEnv):
         self.object.write_root_pose_to_sim(object_default_state[:, :7])
         self.object.write_root_velocity_to_sim(object_default_state[:, 7:])
 
-        finger_joint_ids = [
-            self.hand.joint_names.index(name)
-            for name in self.hand.joint_names
-            if self.cfg.action_target_fingertip[1] in name
-        ]
-        self.cur_targets[:, finger_joint_ids] -= 0.05 * self.hand_dof_pos[:, finger_joint_ids]
-
-        target_finger_pos = self.hand.data.body_link_state_w[:, body_idx, :3]
-        target_finger_rot = self.hand.data.body_link_state_w[:, body_idx, 3:7]
-        world_quat = torch.zeros_like(target_finger_rot)
-        world_quat[..., 0] = 1.0
-        real_pose = transform_between_frames(
-            target_press_pos - target_finger_pos, world_quat, target_finger_rot
-        )
-        real_rot = quat_mul(quat_inv(target_finger_rot), target_press_rot)
+    def _pre_physics_step(self, actions: torch.Tensor) -> None:
+        self._place_presser()
+        self.env_step_counter += 1
+        if self.cfg.relax_finger_joints:
+            finger_joint_ids = [
+                self.hand.joint_names.index(name)
+                for name in self.hand.joint_names
+                if self.cfg.action_target_fingertip[1] in name
+            ]
+            self.cur_targets[:, finger_joint_ids] -= 0.05 * self.hand_dof_pos[:, finger_joint_ids]
 
     def _apply_action(self) -> None:
         self._refresh_lab()
+        if self.cfg.follow_finger_at_physics_rate:
+            # The trajectory is expressed in the moving elastomer frame. Track
+            # that frame at physics rate to avoid contact caused by a stale pose.
+            self._place_presser()
         if self.cfg.torque_control:
             self.torques = self.p_gain * (self.cur_targets - self.hand_dof_pos) - self.d_gain * self.hand_dof_vel
             self.hand.set_joint_effort_target(
@@ -247,15 +273,17 @@ class SharpaWaveInhandRotateTactileAlignEnv(DirectRLEnv):
         pos_diff = (self.cur_targets - self.hand_dof_pos).unsqueeze(1)
         self.pos_diff = torch.cat([self.pos_diff, pos_diff], dim=1)
 
-        return torch.tensor([0], dtype=torch.float32, device=self.device)
+        return torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
 
     def _get_dones(self):
         self._refresh_lab()
-        reset_empty = torch.zeros(self.num_envs)
-        reset_full = torch.ones(self.num_envs)
+        reset_empty = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+        reset_full = torch.ones(self.num_envs, device=self.device, dtype=torch.bool)
+        if getattr(self, "settling", False):
+            return reset_empty, reset_empty
         self.action_sequence_id += 1
 
-        if self.action_sequence_id == 5:
+        if self.action_sequence_id == self.cfg.steps_per_pose:
             self.action_sequence_id = 0
             self.target_pos_counter += 1
 
@@ -263,7 +291,7 @@ class SharpaWaveInhandRotateTactileAlignEnv(DirectRLEnv):
             self.target_pos_counter = 0
             self.total_round += 1
             print(f"reset env, total round: {self.total_round}")
-            return reset_empty, reset_full
+            return reset_empty, reset_full if self.cfg.reset_on_trajectory_end else reset_empty
 
         return reset_empty, reset_empty
 
@@ -314,6 +342,9 @@ class SharpaWaveInhandRotateTactileAlignEnv(DirectRLEnv):
         if 0 in env_ids:
             self.target_pos_counter = 0
             self.env_step_counter = 0
+            self.action_sequence_id = 0
+            self.force_collect = self.force_collect[:, :0]
+            self.pos_diff = self.pos_diff[:, :0]
 
         dof_pos = self.hand.data.default_joint_pos[env_ids]
         dof_pos = saturate(dof_pos, self.hand_dof_lower_limits[env_ids], self.hand_dof_upper_limits[env_ids])
@@ -335,12 +366,18 @@ class SharpaWaveInhandRotateTactileAlignEnv(DirectRLEnv):
         self.at_reset_buf[env_ids] = 1
 
     def _refresh_lab(self):
-        self.fingertip_pos = self.hand.data.body_pos_w[:, self.finger_bodies]
+        self.fingertip_pos = self.hand.data.body_pos_w[:, self.finger_bodies].clone()
         self.fingertip_rot = self.hand.data.body_quat_w[:, self.finger_bodies]
+        if self.cfg.fingertip_local_poses is not None:
+            offset_world = quat_apply(self.fingertip_rot, self._tip_offsets.expand(self.num_envs, -1, -1))
+            self.fingertip_pos = self.fingertip_pos + offset_world
+            self.fingertip_rot = quat_mul(self.fingertip_rot, self._tip_rotations.expand(self.num_envs, -1, -1))
         self.fingertip_pos -= self.scene.env_origins.repeat((1, self.num_fingertips)).reshape(
             self.num_envs, self.num_fingertips, 3
         )
-        self.fingertip_velocities = self.hand.data.body_vel_w[:, self.finger_bodies]
+        self.fingertip_velocities = self.hand.data.body_link_vel_w[:, self.finger_bodies].clone()
+        if self.cfg.fingertip_local_poses is not None:
+            self.fingertip_velocities[..., :3] += torch.cross(self.fingertip_velocities[..., 3:], offset_world, dim=-1)
 
         self.hand_dof_pos = self.hand.data.joint_pos
         self.hand_dof_vel = self.hand.data.joint_vel
@@ -444,14 +481,14 @@ class SharpaWaveInhandRotateTactileAlignEnv(DirectRLEnv):
         self.obs_buf_lag_history[:] = torch.cat([prev_obs_buf, cur_obs_buf], dim=1)
 
         at_reset_env_ids = self.at_reset_buf.nonzero(as_tuple=False).squeeze(-1)
-        self.obs_buf_lag_history[at_reset_env_ids, :, 0:22] = unscale(
+        self.obs_buf_lag_history[at_reset_env_ids, :, 0:self.num_hand_dofs] = unscale(
             self.hand_dof_pos[at_reset_env_ids],
             self.hand_dof_lower_limits[at_reset_env_ids],
             self.hand_dof_upper_limits[at_reset_env_ids],
         ).clone().unsqueeze(1)
-        self.obs_buf_lag_history[at_reset_env_ids, :, 22:44] = self.hand_dof_pos[at_reset_env_ids].unsqueeze(1)
-        self.obs_buf_lag_history[at_reset_env_ids, :, 44:49] = sensed_contacts[at_reset_env_ids].unsqueeze(1)
-        self.obs_buf_lag_history[at_reset_env_ids, :, 49:64] = contact_pos[at_reset_env_ids].unsqueeze(1)
+        self.obs_buf_lag_history[at_reset_env_ids, :, self.num_hand_dofs:2*self.num_hand_dofs] = self.hand_dof_pos[at_reset_env_ids].unsqueeze(1)
+        self.obs_buf_lag_history[at_reset_env_ids, :, 2*self.num_hand_dofs:2*self.num_hand_dofs+5] = sensed_contacts[at_reset_env_ids].unsqueeze(1)
+        self.obs_buf_lag_history[at_reset_env_ids, :, 2*self.num_hand_dofs+5:2*self.num_hand_dofs+20] = contact_pos[at_reset_env_ids].unsqueeze(1)
         self.at_reset_buf[at_reset_env_ids] = 0
         obs_buf = self.obs_buf_lag_history[:, -3:].reshape(self.num_envs, -1).clone()
 

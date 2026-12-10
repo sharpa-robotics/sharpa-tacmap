@@ -1,42 +1,49 @@
 import numpy as np
 import cv2
 import torch
-from collections import deque
-import os
+
+
+def load_map(cfg):
+    """Return body-local points (meters), outward normals and the original valid mask."""
+    step = cfg.resolution_step
+    points = np.load(cfg.points_npy)[::step, ::step].astype(np.float64)
+    normals = np.load(cfg.normals_npy)[::step, ::step].astype(np.float64)
+    if points.shape != normals.shape or points.shape[-1] != 3:
+        raise ValueError("Point/normal maps must have matching H x W x 3 shapes")
+    if not np.isfinite(points).all() or not np.isfinite(normals).all():
+        raise ValueError("Sensor maps contain non-finite values")
+    lengths = np.linalg.norm(normals, axis=-1)
+    valid = lengths > 0
+    normals = normals / np.maximum(lengths[..., None], 1e-12)
+    points = points * cfg.correction_scale - cfg.pts_offsets * normals
+    if cfg.offset.convention != "world":
+        raise ValueError("Map geometry expects body-local offset with convention='world'")
+    w, x, y, z = np.asarray(cfg.offset.rot) / np.linalg.norm(cfg.offset.rot)
+    rotation = np.array([[1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)],
+                         [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w)],
+                         [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)]])
+    return points @ rotation.T + cfg.offset.pos, normals @ rotation.T, valid
 
 
 class _VBTSPanel:
-    def __init__(self, H: int, W: int, resolution_step: int, title: str = "VBTS Deform (env 0)"):
+    def __init__(self, H: int, W: int, resolution_step: int, title: str = "Deform"):
         import omni.ui as ui
-        self.ui = ui
         self.H, self.W = int(H), int(W)
         self.resolution_step = resolution_step
-        self._win = ui.Window(title, width=self.W + 24, height=self.H + 90)
+        self._win = ui.Window(title, width=self.W + 24, height=self.H + 40)
+        self._prov = ui.ByteImageProvider()
         with self._win.frame:
-            with ui.VStack(spacing=6):
-                self._stats = ui.Label("min=0.0  max=0.0  mean=0.0")
-                self._prov = ui.ByteImageProvider()
-                ui.ImageWithProvider(self._prov, width=self.W, height=self.H)
+            ui.ImageWithProvider(self._prov, width=self.W, height=self.H)
 
-    @staticmethod
-    def _to_rgba(arr2d_np, clip_max=None):
-        a = np.nan_to_num(arr2d_np, nan=0.0, posinf=0.0, neginf=0.0)
-        if clip_max <= 1e-12:
-            g = np.zeros_like(a, dtype=np.uint8)
-        else:
-            g = np.clip(a, 0.0, clip_max).astype(np.uint8)
-        return np.stack([g, g, g, np.full_like(g, 255, dtype=np.uint8)], axis=-1)
-
-    def update(self, arr2d_np, f=None, clip_max=None, points:list|None=None):
-        rgba = self._to_rgba(arr2d_np, clip_max=clip_max)
-        rgb = rgba[:, :, :3]
-        rgb = np.ascontiguousarray(rgb, dtype=np.uint8)     # (H, W, 3), C-contiguous
+    def update(self, arr2d_np, f=None, clip_max=255, points=None):
+        gray = np.clip(np.nan_to_num(arr2d_np), 0, clip_max).astype(np.uint8)
+        rgba = np.stack([gray, gray, gray, np.full_like(gray, 255)], axis=-1)
+        rgb = np.ascontiguousarray(rgba[:, :, :3], dtype=np.uint8)
         if f is not None:
             z = 20 // self.resolution_step
             for var in f:
                 cv2.putText(rgb, f'{var:.3f}', (5//self.resolution_step, z), cv2.FONT_HERSHEY_SIMPLEX, 0.6/self.resolution_step, (0, 255, 0), 2)
                 z += 20 // self.resolution_step
-        
         if points:
             for pt in points:
                 if pt is None:
@@ -46,14 +53,8 @@ class _VBTSPanel:
                 if x<0 or x>=self.W or y<0 or y>=self.H:
                     continue
                 cv2.circle(rgb, (x, y), radius=4//self.resolution_step, color=(0, 0, 255))
-
         rgba[:, :, :3] = rgb
-        rgba = np.ascontiguousarray(rgba, dtype=np.uint8)   # (H, W, 4), C-contiguous
-        flat = rgba.reshape(-1)  # 1-D view (avoids multi-dimensional memoryview)
-        self._prov.set_bytes_data(memoryview(flat), (self.W, self.H))
-        self._stats.text = f"min={arr2d_np.min():.6f}  max={arr2d_np.max():.6f}  mean={arr2d_np.mean():.6f}"
-
-        
+        self._prov.set_bytes_data(memoryview(np.ascontiguousarray(rgba).reshape(-1)), (self.W, self.H))
 
 
 class VBTSVizWrapper:
@@ -66,27 +67,21 @@ class VBTSVizWrapper:
             if vbts_cfg.debug_viz:
                 self._sensor_idx.append(i)
         self._panel = None
-        self._H = 240 / self.cfg.resolution_step   # you can change these if your VBTS uses a different resolution
-        self._W = 240 / self.cfg.resolution_step
+        self._H = 240 // self.cfg.resolution_step   # you can change these if your VBTS uses a different resolution
+        self._W = 240 // self.cfg.resolution_step
         self._clip_max = 255                       # set to your sensor's max distance if you want fixed brightness
 
-        POINTS_NPY_4F = "assets/tactilesensor_map/tactileSensor_map_4F_point.npy"
-        NORMALS_NPY_4F = "assets/tactilesensor_map/tactileSensor_map_4F_normal.npy"
-        POINTS_NPY_TH = "assets/tactilesensor_map/tactileSensor_map_TH_point.npy"
-        NORMALS_NPY_TH = "assets/tactilesensor_map/tactileSensor_map_TH_normal.npy"
-
-        self.th_points = np.load(POINTS_NPY_TH)/1000.0
-        self.th_normals = np.load(NORMALS_NPY_TH)/1000.0
-        self.f4_points = np.load(POINTS_NPY_4F)/1000.0
-        self.f4_normals = np.load(NORMALS_NPY_4F)/1000.0
-
-
+        self.maps = [load_map(cfg) for cfg in self.cfg.vbts_sensor]
 
     def reset(self, *args, **kwargs):
         out = self._env.reset(*args, **kwargs)
         obs = out[0] if isinstance(out, tuple) else out
         self._maybe_init_panel(obs)
         self._update_panel(obs)
+        if self._show:
+            center = self.hand.data.body_link_pos_w[self._env_idx[0]].mean(0)
+            eye = center + torch.tensor([0.36, 0.015, 0.10], device=self.device)
+            self.sim.set_camera_view(eye.cpu().tolist(), center.cpu().tolist())
         return out
 
     def step(self, action):
@@ -103,7 +98,6 @@ class VBTSVizWrapper:
 
     def _maybe_init_panel(self, observations):
         if not self._show or self._panel is not None: 
-            print("[VBTSVizProxy] Warning: VBTSVizProxy already initialized. Skipping...")
             return
         if not isinstance(observations, dict) or "vbts_deform" not in observations: 
             print("[VBTSVizProxy] Warning: 'vbts_deform' not found in observations during init. Skipping...")
@@ -127,33 +121,17 @@ class VBTSVizWrapper:
             self._H,
             self._W,
             self.cfg.resolution_step,
-            title=f"VBTS Deform (env {env_id}, sensor {sensor_id})",
+            title="Deform",
         ) for sensor_id in self._sensor_idx} for env_id in self._env_idx}
 
     def _get_2d_point(self, point_3d, sensor_id):
-        if sensor_id == 0:
-            if point_3d is not None and hasattr(self, "th_points") and np.linalg.norm(point_3d)>1e-3:
-                points = self.th_points.reshape(-1, 3)  # (H*W, 3)
-                dists = ((points - point_3d) ** 2).sum(axis=1)
-                min_idx = dists.argmin()
-                i, j = divmod(min_idx, self._W)
-                point_2d = [j, i]
-            else:
-                point_2d = None
-        else:
-            if point_3d is not None and hasattr(self, "f4_points") and np.linalg.norm(point_3d)>1e-3:
-                points = self.f4_points.reshape(-1, 3)  # (H*W, 3)
-                dists = ((points - point_3d) ** 2).sum(axis=1)
-                min_idx = dists.argmin()
-                i, j = divmod(min_idx, self._W)
-                point_2d = [j, i]
-                
-            else:
-                point_2d = None
-            
-        return point_2d
-
-
+        if point_3d is None or not np.isfinite(point_3d).all() or np.linalg.norm(point_3d) < 1e-6:
+            return None
+        points, _, valid = self.maps[sensor_id]
+        distance = ((points - point_3d) ** 2).sum(axis=-1)
+        distance[~valid] = np.inf
+        row, col = np.unravel_index(distance.argmin(), distance.shape)
+        return [int(col), int(row)]
 
     def _update_panel(self, observations):
 
@@ -171,7 +149,7 @@ class VBTSVizWrapper:
         for env_id in self._env_idx:
             for sensor_id in self._sensor_idx:
                 # UPDATED: handle multi-sensor output [N, H*W, S] strictly
-                if vbts.ndim == 4 or vbts.shape[2] == self._H or vbts.shape[3] == self._W:
+                if vbts.ndim == 4 and vbts.shape[2] == self._H and vbts.shape[3] == self._W:
                     # sensor index check
                     if sensor_id >= num_sensors:
                         print(
@@ -205,4 +183,4 @@ class VBTSVizWrapper:
                     )
                     return
                 if not self._show or self._panel is None: return
-                self._panel[env_id][sensor_id].update(v, f, clip_max=self._clip_max, points=None)
+                self._panel[env_id][sensor_id].update(v, f, clip_max=self._clip_max, points=[point_2d])
