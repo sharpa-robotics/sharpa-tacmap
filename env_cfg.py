@@ -16,7 +16,12 @@ from isaaclab.sim import PhysxCfg, SimulationCfg
 from isaaclab.utils import configclass
 from isaaclab.sensors.ray_caster import patterns
 
-from .tacmap_sensor.sharpa_tacmap_cfg import SharpaTacmapCfg
+try:
+    from .tacmap_sensor.sharpa_tacmap_cfg import SharpaTacmapCfg
+except ImportError:
+    from tacmap_sensor.sharpa_tacmap_cfg import SharpaTacmapCfg
+
+ASSET_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
 
 
@@ -189,7 +194,7 @@ class SharpaWaveEnvCfg(DirectRLEnvCfg):
     ]
 
     # presser object
-    presser_name="square_2"
+    presser_name="cylinder_D4"  # Bundled default; square_2 is not included in this repository.
     presser_init_pos=[4.0472246564992175e-07, -0.025318063702228378, -0.022740620164500486, 0.9659258262890691, -0.25881904510251796, 9.718005352954428e-17, 9.824732604252323e-17]
     press_direction = [0.99998827, 0.00242228, 0.00419551]
     press_info = presser_name
@@ -220,10 +225,10 @@ class SharpaWaveEnvCfg(DirectRLEnvCfg):
     )
 
     # tacmap sensor
-    POINTS_NPY_4F = "assets/tactilesensor_map/tactileSensor_map_4F_point.npy"
-    NORMALS_NPY_4F = "assets/tactilesensor_map/tactileSensor_map_4F_normal.npy"
-    POINTS_NPY_TH = "assets/tactilesensor_map/tactileSensor_map_TH_point.npy"
-    NORMALS_NPY_TH = "assets/tactilesensor_map/tactileSensor_map_TH_normal.npy"
+    POINTS_NPY_4F = os.path.join(ASSET_ROOT, "tactilesensor_map", "tactileSensor_map_4F_point.npy")
+    NORMALS_NPY_4F = os.path.join(ASSET_ROOT, "tactilesensor_map", "tactileSensor_map_4F_normal.npy")
+    POINTS_NPY_TH = os.path.join(ASSET_ROOT, "tactilesensor_map", "tactileSensor_map_TH_point.npy")
+    NORMALS_NPY_TH = os.path.join(ASSET_ROOT, "tactilesensor_map", "tactileSensor_map_TH_normal.npy")
     resolution_step = 1
     vbts_sensor = [
         SharpaTacmapCfg(
@@ -357,3 +362,70 @@ class SharpaWaveEnvCfg(DirectRLEnvCfg):
     action_target_pos = [[-0.024952680912017827, -0.018483116497920175, 0.002010279779405183, 0.7071067811801017, -3.019609190115596e-06, 0.7071067811800986, -3.0196091876020132e-06]]
 
     env_info = {}
+
+    # Defaults preserve the original Wave01 recording and control behavior.
+    version = "wave01"
+    steps_per_pose = 5
+    settle_steps = 0
+    relax_finger_joints = True
+    follow_finger_at_physics_rate = False
+    reset_on_trajectory_end = True
+    record_initial_state = True
+    start_at_zero = False
+    presser_start_offset = -0.004
+    fingertip_local_poses = None
+
+
+@configclass
+class SharpaWave02EnvCfg(SharpaWaveEnvCfg):
+    version = "wave02"
+    POINTS_NPY_4F = os.path.join(ASSET_ROOT, "tactilesensor_map", "tactileSensor_map_4F_point_wave_02.npy")
+    NORMALS_NPY_4F = os.path.join(ASSET_ROOT, "tactilesensor_map", "tactileSensor_map_4F_normal_wave_02.npy")
+    POINTS_NPY_TH = os.path.join(ASSET_ROOT, "tactilesensor_map", "tactileSensor_map_TH_point_wave_02.npy")
+    NORMALS_NPY_TH = os.path.join(ASSET_ROOT, "tactilesensor_map", "tactileSensor_map_TH_normal_wave_02.npy")
+    settle_steps = 20
+    relax_finger_joints = False
+    follow_finger_at_physics_rate = True
+    reset_on_trajectory_end = False
+    record_initial_state = False
+    presser_start_offset = 0.0
+
+    def __post_init__(self):
+        fingers = ("thumb", "index", "middle", "ring", "pinky")
+        joint_names = [
+            "right_thumb_CMC_FE",
+            "right_thumb_CMC_AA",
+            "right_thumb_MCP_FE",
+            "right_thumb_MCP_AA",
+            "right_thumb_IP",
+            "right_index_MCP_FE",
+            "right_index_MCP_AA",
+            "right_index_PIP",
+            "right_index_DIP",
+            "right_middle_MCP_FE",
+            "right_middle_MCP_AA",
+            "right_middle_PIP",
+            "right_middle_DIP",
+            "right_ring_MCP_FE",
+            "right_ring_MCP_AA",
+            "right_ring_PIP",
+            "right_ring_DIP",
+            "right_pinky_MCP_FE",
+            "right_pinky_MCP_AA",
+            "right_pinky_PIP",
+            "right_pinky_DIP",
+        ]
+        self.robot_cfg.spawn.usd_path = os.path.join(ASSET_ROOT, "sharpawave", "right_sharpa_wave_02.usd")
+        self.robot_cfg.init_state.joint_pos = {
+            name: self.robot_cfg.init_state.joint_pos[name] for name in joint_names
+        }
+        self.actuated_joint_names = joint_names
+        self.action_space = len(joint_names)
+        self.observation_space = 3 * (2 * len(joint_names) + 20)
+        for i, sensor in enumerate(self.vbts_sensor):
+            kind = "TH" if i == 0 else "4F"
+            sensor.points_npy = getattr(self, f"POINTS_NPY_{kind}")
+            sensor.normals_npy = getattr(self, f"NORMALS_NPY_{kind}")
+        # These tips are child Xforms, resolved relative to the DP rigid bodies at startup.
+        self.fingertip_body_names = [f"right_{finger}_DP" for finger in fingers]
+        self.fingertip_local_poses = [f"right_{finger}_fingertip" for finger in fingers]

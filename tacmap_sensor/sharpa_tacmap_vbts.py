@@ -13,11 +13,14 @@ from isaaclab.sensors.ray_caster.ray_cast_utils import obtain_world_pose_from_vi
 from isaaclab.utils.warp import raycast_dynamic_meshes
 from isaaclab.sensors.ray_caster.multi_mesh_ray_caster import MultiMeshRayCaster
 
-from ..torch_jit_utils import deform_quantize
+try:
+    from ..torch_jit_utils import deform_quantize
+except ImportError:
+    from torch_jit_utils import deform_quantize
 import torchvision.transforms as transforms
 
 if TYPE_CHECKING:
-    from .sharpa_multi_mesh_vbts_cfg import SharpaMultiMeshVBTSCfg
+    from .sharpa_tacmap_cfg import SharpaTacmapCfg
 
 import omni.usd as omni_usd
 from pxr import Gf, UsdGeom, Sdf, Vt
@@ -26,17 +29,16 @@ from pxr import Gf, UsdGeom, Sdf, Vt
 class SharpaTacmap(MultiMeshRayCaster):
     """Sharpa Vision-Based Tactile Sensor (VBTS) based on ray casting from surface points and normals."""
 
-    cfg: SharpaMultiMeshVBTSCfg
+    cfg: SharpaTacmapCfg
     UNSUPPORTED_TYPES: ClassVar[set[str]] = set()
 
-    def __init__(self, cfg: SharpaMultiMeshVBTSCfg):
+    def __init__(self, cfg: SharpaTacmapCfg):
         # check data_types, no need to write additional functions as ray_caster_camera.py
         for name in cfg.data_types:
             if name not in ["distance_along_normal"]:
                 raise ValueError(f"Unsupported data type: {name}")
         # initialize
         super().__init__(cfg)
-        MultiMeshRayCaster.__init__(self, cfg)
         # create empty variables for storing output data
         self._data = MultiMeshRayCasterData()
 
@@ -101,7 +103,8 @@ class SharpaTacmap(MultiMeshRayCaster):
 
         assert pts_np.shape[-1] == 3 and nrm_np.shape[-1] == 3
         assert pts_np.shape[0] == nrm_np.shape[0]
-        # normalize normals just in case, may be uunnecessary
+        self.valid_mask = torch.tensor(np.linalg.norm(nrm_np, axis=-1) > 0, device=self._device)
+        # normalize normals just in case, may be unnecessary
         nrm_norm = np.linalg.norm(nrm_np, axis=-1, keepdims=True) + 1e-12
         nrm_np = nrm_np / nrm_norm
         # to torch tensor and copy to device
@@ -281,7 +284,7 @@ class SharpaTacmap(MultiMeshRayCaster):
         )
 
         # Invalidate when contact is detected on CPD pass
-        cpd_keep = torch.isfinite(cpd_distance) & torch.isfinite(cpd_ray_depth)
+        cpd_keep = torch.isfinite(cpd_distance) & torch.isfinite(cpd_ray_depth) & self.valid_mask.unsqueeze(0)
 
         # filter out the "odd situation" that the points is outside the object mesh
         ray_depth_afterCPD = torch.where(cpd_keep, cpd_distance, torch.zeros_like(cpd_distance)) 
@@ -294,6 +297,7 @@ class SharpaTacmap(MultiMeshRayCaster):
             export_ray_depth_quantize = deform_quantize(export_ray_depth.view(-1, self.num_rays, 1))
             export_ray_depth_quantize = export_ray_depth_quantize.reshape(len(env_ids), 240//self.cfg.resolution_step, 240//self.cfg.resolution_step)
             export_ray_depth_quantize = self.blur(export_ray_depth_quantize)
+            export_ray_depth_quantize *= self.valid_mask.reshape(1, 240//self.cfg.resolution_step, 240//self.cfg.resolution_step)
 
             self._data.output["distance_along_normal"][env_ids] = export_ray_depth_quantize.view(-1, self.num_rays, 1)
 
