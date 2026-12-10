@@ -363,8 +363,8 @@ class SharpaWaveEnvCfg(DirectRLEnvCfg):
 
     env_info = {}
 
-    # Defaults preserve the original Wave01 recording and control behavior.
-    version = "wave01"
+    # Defaults preserve the original W01 recording and control behavior.
+    version = "W01"
     steps_per_pose = 5
     settle_steps = 0
     relax_finger_joints = True
@@ -376,13 +376,16 @@ class SharpaWaveEnvCfg(DirectRLEnvCfg):
     fingertip_local_poses = None
 
 
+SharpaW01EnvCfg = SharpaWaveEnvCfg
+
+
 @configclass
-class SharpaWave02EnvCfg(SharpaWaveEnvCfg):
-    version = "wave02"
-    POINTS_NPY_4F = os.path.join(ASSET_ROOT, "tactilesensor_map", "tactileSensor_map_4F_point_wave_02.npy")
-    NORMALS_NPY_4F = os.path.join(ASSET_ROOT, "tactilesensor_map", "tactileSensor_map_4F_normal_wave_02.npy")
-    POINTS_NPY_TH = os.path.join(ASSET_ROOT, "tactilesensor_map", "tactileSensor_map_TH_point_wave_02.npy")
-    NORMALS_NPY_TH = os.path.join(ASSET_ROOT, "tactilesensor_map", "tactileSensor_map_TH_normal_wave_02.npy")
+class SharpaW02EnvCfg(SharpaWaveEnvCfg):
+    version = "W02"
+    POINTS_NPY_4F = os.path.join(ASSET_ROOT, "tactilesensor_map", "tactileSensor_map_4F_point_W02.npy")
+    NORMALS_NPY_4F = os.path.join(ASSET_ROOT, "tactilesensor_map", "tactileSensor_map_4F_normal_W02.npy")
+    POINTS_NPY_TH = os.path.join(ASSET_ROOT, "tactilesensor_map", "tactileSensor_map_TH_point_W02.npy")
+    NORMALS_NPY_TH = os.path.join(ASSET_ROOT, "tactilesensor_map", "tactileSensor_map_TH_normal_W02.npy")
     settle_steps = 20
     relax_finger_joints = False
     follow_finger_at_physics_rate = True
@@ -415,7 +418,7 @@ class SharpaWave02EnvCfg(SharpaWaveEnvCfg):
             "right_pinky_PIP",
             "right_pinky_DIP",
         ]
-        self.robot_cfg.spawn.usd_path = os.path.join(ASSET_ROOT, "sharpawave", "right_sharpa_wave_02.usd")
+        self.robot_cfg.spawn.usd_path = os.path.join(ASSET_ROOT, "sharpawave", "right_sharpa_W02.usd")
         self.robot_cfg.init_state.joint_pos = {
             name: self.robot_cfg.init_state.joint_pos[name] for name in joint_names
         }
