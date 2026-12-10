@@ -1,4 +1,4 @@
-"""Run the Wave01 or Wave02 TacMap pressing example."""
+"""Run the Sharpa W01 or W02 TacMap pressing example."""
 from pathlib import Path
 import argparse
 import json
@@ -6,8 +6,8 @@ import sys
 
 from isaaclab.app import AppLauncher
 
-DEFAULT_HAND = "wave02"  # "wave01" or "wave02"
-# DEFAULT_HAND = "wave01"
+DEFAULT_HAND = "W02"  # "W01" or "W02"
+# DEFAULT_HAND = "W01"
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -15,16 +15,24 @@ if str(ROOT) not in sys.path:
 
 FINGERS = ("thumb", "index", "middle", "ring", "pinky")
 DEFAULT_CASES = {
-    "wave01": "cylinder_D4_left_145_20250904193821_40_60.json",
-    "wave02": "cylinder_D4_left_145_20250904193821_40_60_wave_02.json",
+    "W01": "cylinder_D4_left_145_20250904193821_40_60.json",
+    "W02": "cylinder_D4_left_145_20250904193821_40_60_W02.json",
 }
+
+
+def _normalize_hand(value: str) -> str:
+    upper = value.strip().upper()
+    if upper in ("W01", "W02"):
+        return upper
+    raise argparse.ArgumentTypeError(f"Invalid hand {value!r}; choose 'W01' or 'W02'.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--hand",
-        choices=("wave01", "wave02"),
+        type=_normalize_hand,
+        choices=("W01", "W02"),
         default=None,
         help=f"Hand generation to simulate (defaults to DEFAULT_HAND={DEFAULT_HAND!r}, or the --press_info JSON version).",
     )
@@ -41,7 +49,7 @@ def main():
         parser.error("num_envs must be positive and render_deform_env must select an existing environment")
 
     if args.press_info is None:
-        hand = args.hand or DEFAULT_HAND
+        hand = _normalize_hand(args.hand or DEFAULT_HAND)
         if args.finger != "index":
             parser.error("Bundled cases target index; other fingers require a matching --press_info JSON")
         path = (ROOT / "assets" / "test_case" / DEFAULT_CASES[hand]).resolve()
@@ -51,9 +59,10 @@ def main():
         if not path.is_file():
             raise FileNotFoundError(f"Press info JSON file not found: {path}")
         case = json.loads(path.read_text())
-        hand = args.hand or case.get("version", "wave01")
+        case_hand = _normalize_hand(str(case.get("version", "W01")))
+        hand = args.hand or case_hand
 
-    if case.get("version", "wave01") != hand or case.get("finger", "index") != args.finger:
+    if _normalize_hand(str(case.get("version", "W01"))) != hand or case.get("finger", "index") != args.finger:
         parser.error("The press case must match the selected hand and finger")
 
     import numpy as np
@@ -78,7 +87,7 @@ def main():
     try:
         import torch
         from env import SharpaWaveInhandRotateTactileAlignEnv
-        from env_cfg import SharpaWaveEnvCfg, SharpaWave02EnvCfg
+        from env_cfg import SharpaW01EnvCfg, SharpaW02EnvCfg
         from tactile_align_wrapper import TactileAlignWrapper
 
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -86,7 +95,7 @@ def main():
         torch.backends.cudnn.deterministic = False
         torch.backends.cudnn.benchmark = False
 
-        cfg = (SharpaWaveEnvCfg if hand == "wave01" else SharpaWave02EnvCfg)()
+        cfg = (SharpaW01EnvCfg if hand == "W01" else SharpaW02EnvCfg)()
         cfg.scene.num_envs = args.num_envs
         cfg.seed = args.seed
         if args.device is not None:
